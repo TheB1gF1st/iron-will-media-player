@@ -211,7 +211,11 @@ def best_copy(fps, members, order=QUALITY_ORDER):
     """Which file to keep: VDF-style priority (longest, then sharpest, smoothest, best bitrate, biggest).
     Lengths within 10% count as equal, so an added intro or a few extra seconds don't beat a sharper copy."""
     longest = max(fps[i].duration for i in members)
-    members = [i for i in members if fps[i].duration >= 0.9 * longest] or members
+    top_res = max((fps[i].resolution for i in members if fps[i].duration >= 0.9 * longest), default=0)
+    # A copy up to 25% shorter still counts when it's at least twice as sharp: an old 480p copy with a 4-minute
+    # intro shouldn't beat the 1080p one (Will, 2026-11-22: 640x480 picked over 1920x1080).
+    members = [i for i in members if fps[i].duration >= 0.9 * longest
+               or (fps[i].duration >= 0.75 * longest and fps[i].resolution >= 2 * top_res)] or members
 
     def key(i):
         fp = fps[i]

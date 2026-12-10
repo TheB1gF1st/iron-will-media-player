@@ -11,13 +11,14 @@ from PySide6.QtCore import QObject, Signal, QEasingCurve, QEvent, QPoint, QRectF
 from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPixmap,
                            QGuiApplication, QRadialGradient, QFontDatabase, QFontMetrics, QPen)
 from PySide6.QtWidgets import (QFileDialog, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QVBoxLayout, QWidget, QApplication, QPushButton)
+                               QMessageBox, QVBoxLayout, QWidget, QApplication, QPushButton,
+                               QAbstractButton, QAbstractSlider, QLineEdit, QMenu)
 
 import threading
 import time
 
 from .. import display, foreign_subs, playlist, taskbar
-from ..engine import PlayerEngine
+from ..engine import PlayerEngine, VisualizerPlayer
 from ..settings import LANGUAGES, Config, apply_to_mpv
 from ..video_view import MpvVideoWidget
 from ..resume import ResumeStore
@@ -39,8 +40,9 @@ DEBUG = bool(os.environ.get("IW_DEBUG"))
 
 
 def log(*args):
-    if DEBUG:
-        print(*args, file=sys.stderr, flush=True)
+    if DEBUG:  # to a file: without a console, stderr goes nowhere
+        with open(os.path.join(os.environ.get("TEMP", "."), "iw-debug.log"), "a", encoding="utf-8") as f:
+            print(time.strftime("%H:%M:%S"), *args, file=f)
 
 
 FILE_FILTER = ("Media files (" + " ".join("*" + e for e in sorted(playlist.MEDIA_EXTS | playlist.PLAYLIST_EXTS))
@@ -90,10 +92,21 @@ class BottomBar(QWidget):
         self.mini = IconButton(Glyph.MINI, "Mini view (always on top)")
         self.full = IconButton(Glyph.FULL, "Full screen (F)")
         self.more = IconButton(Glyph.MORE, "More options")
+        self.shuffle = IconButton("", "Shuffle", 16)
+        self.repeat = IconButton("", "Repeat", 16)
+        # Music files only: one click = next visualizer, right-click = pick from the full list
+        self.vis = QPushButton("")
+        self.vis.setFont(ui_font(13))
+        self.vis.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vis.setToolTip("Visualizer: click for the next one, right-click for the list (V)")
+        self.vis.setStyleSheet("QPushButton{color:white;background:rgba(255,255,255,30);border:1px solid rgba(255,255,255,70);"
+                               "border-radius:6px;padding:4px 10px;}QPushButton:hover{background:rgba(255,255,255,60);}")
+        self.vis.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.vis.hide()
         left, center, right = QHBoxLayout(), QHBoxLayout(), QHBoxLayout()
-        for w in (self.volume, self.subs, self.speed):
+        for w in (self.volume, self.subs, self.speed, self.vis):
             left.addWidget(w)
-        for w in (self.back, self.play, self.fwd):
+        for w in (self.shuffle, self.back, self.play, self.fwd, self.repeat):
             center.addWidget(w)
         for w in (self.mini, self.full, self.more):
             right.addWidget(w)
@@ -103,6 +116,18 @@ class BottomBar(QWidget):
         row.addLayout(center)
         row.addLayout(right, 1)
         lay.addLayout(row)
+
+    def set_visualize_only(self, on):
+        """PC-audio mode: only the visualizer switch, plus previous / play-pause / next for whatever the PC is
+        playing (Spotify etc.), sent as Windows media keys. Normal mode puts the player's own buttons back."""
+        for w in (self.title, self.seek, self.elapsed, self.remaining, self.volume, self.subs, self.speed,
+                  self.mini, self.full, self.more, self.shuffle, self.repeat):
+            w.setVisible(not on)
+        if on:
+            self.back.skip = self.fwd.skip = None
+            self.back.set_glyph(""); self.back.setToolTip("Previous track (the app playing on this PC)")
+            self.fwd.set_glyph(""); self.fwd.setToolTip("Next track (the app playing on this PC)")
+            self.play.set_glyph(""); self.play.setToolTip("Play / pause (the app playing on this PC)")
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -172,10 +197,54 @@ class BrandLabel(QWidget):
         p.drawPath(path)
 
 
+class PillButton(QPushButton):
+    """Outlined pill drawn with anti-aliasing (stylesheet border-radius leaves jagged edges)."""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setFont(ui_font(13))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        fm = self.fontMetrics()
+        self.setFixedSize(fm.horizontalAdvance(text) + 36, max(30, fm.height() + 14))
+        self.blink = False
+        self.pressed.connect(self._blink)
+
+    def _blink(self):
+        """A quick red flash on click, so you can see it registered."""
+        self.blink = True
+        self.update()
+        QTimer.singleShot(220, lambda: (setattr(self, "blink", False), self.update()))
+
+    def enterEvent(self, e):
+        self.update()
+
+    def leaveEvent(self, e):
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hot = self.underMouse()
+        r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        if self.blink:
+            p.setBrush(QColor(232, 17, 35, 200))   # red fill while it blinks
+        elif self.isDown():
+            p.setBrush(QColor(255, 255, 255, 20))
+        else:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        # Faded until hovered, so they stay quiet on the otherwise empty start screen
+        p.setPen(QPen(QColor("#E81123") if hot or self.blink else QColor(255, 255, 255, 38), 1.3))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.setPen(QColor(255, 255, 255, 255 if hot or self.blink else 95))
+        p.setFont(self.font())
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+
+
 class Welcome(QWidget):
     """Shown before anything is opened."""
 
-    def __init__(self, on_open, parent=None, on_menu=None, on_more=None):
+    def __init__(self, on_open, parent=None, on_menu=None, on_more=None, on_pc_audio=None, on_dupes=None):
         super().__init__(parent)
         self.setMouseTracking(True)  # so moving toward the top drops the close orb here as well
         self.on_menu = on_menu
@@ -217,6 +286,26 @@ class Welcome(QWidget):
         lay.addSpacing(14)
         lay.addWidget(hint, 0, Qt.AlignmentFlag.AlignHCenter)
         lay.addStretch(1)
+        # Small shortcuts at the bottom, so nobody has to dig through the right-click menu for them.
+        pills = QHBoxLayout()
+        pills.setSpacing(12)
+        pills.addStretch(1)
+        for text, tip, fn in (("Visualize PC audio", "Show a visualizer for Spotify, YouTube or anything else playing on this PC", on_pc_audio),
+                              ("Find duplicates", "Find duplicate videos in your folders (Ctrl+D)", on_dupes)):
+            if not fn:
+                continue
+            pill = PillButton(text)
+            pill.setToolTip(tip)
+            pill.clicked.connect(fn)
+            pills.addWidget(pill)
+        made = [pills.itemAt(i).widget() for i in range(pills.count()) if pills.itemAt(i).widget()]
+        if made:  # same width for every pill, so they look like a matched pair
+            wmax = max(w.width() for w in made)
+            for w in made:
+                w.setFixedWidth(wmax)
+        pills.addStretch(1)
+        lay.addLayout(pills)
+        lay.addSpacing(18)
 
     def contextMenuEvent(self, e):
         # It covers the video until something is opened: right-click still brings up the menu (Options, Open...)
@@ -235,9 +324,10 @@ class Welcome(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         g = QRadialGradient(self.width() / 2, self.height() * 0.42, max(self.width(), self.height()) * 0.7)
-        g.setColorAt(0.0, QColor(46, 18, 22))
-        g.setColorAt(0.55, QColor(16, 14, 16))
-        g.setColorAt(1.0, QColor(6, 6, 7))
+        g.setColorAt(0.0, QColor(68, 16, 22))   # a visible deep red glow behind the logo...
+        g.setColorAt(0.3, QColor(38, 13, 17))
+        g.setColorAt(0.65, QColor(14, 11, 12))
+        g.setColorAt(1.0, QColor(5, 5, 6))      # ...fading to near-black edges
         p.fillRect(self.rect(), g)
 
 
@@ -272,6 +362,9 @@ class MainWindow(QMainWindow):
         self.paused = True
         self.mini_geometry = None
         self.was_maximized = False
+        # Our own full screen mode. Qt also calls a borderless maximized window "full screen", which made the border
+        # and View > Presets stop applying, so the frame and menu bar follow this instead of isFullScreen().
+        self.in_fullscreen = False
         self.last_mouse = QPoint()
         self.actions_by_id = {}
         self.sysmenu = None
@@ -311,8 +404,13 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(stage)
         self.stage = stage
         self.video = MpvVideoWidget(self.engine, stage)
+        self.visualizer = None  # created only for audio files that need a picture
+        self.vis_sync = QTimer(self, interval=250)
+        self.vis_sync.timeout.connect(self._sync_visualizer)
+        self._last_vis_seek = 0.0
         self.welcome = Welcome(self.open_dialog, stage, on_menu=lambda pos: self.show_context_menu(pos),
-                               on_more=self._welcome_more)
+                               on_more=self._welcome_more, on_pc_audio=lambda: self.toggle_pc_audio(),
+                               on_dupes=lambda: self.open_duplicates())
         self.bar = BottomBar(stage)
         self.prev_btn = IconButton(Glyph.LEFT, "Previous in folder (PgUp)", 22, 48)
         self.next_btn = IconButton(Glyph.RIGHT, "Next in folder (PgDn)", 22, 48)
@@ -361,7 +459,10 @@ class MainWindow(QMainWindow):
             self.effects[w] = eff
         self.chrome_visible = True
         self.fade = QVariantAnimation(self, duration=260)
-        self.fade.valueChanged.connect(lambda v: [e.setOpacity(v) for e in self.effects.values()])
+        # The side arrow under the pointer stays put while the rest fades, so a click never lands on the video
+        # (and pauses it) because the arrow vanished from under the mouse.
+        self.fade.valueChanged.connect(lambda v: [e.setOpacity(1.0 if self._held_arrow(w) else v)
+                                                  for w, e in self.effects.items()])
         self.fade.finished.connect(self._fade_done)
         self.hide_timer = QTimer(self, singleShot=True, interval=HIDE_AFTER_MS)
         self.hide_timer.timeout.connect(self.hide_chrome)
@@ -380,6 +481,8 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         else:
             self.resize(1280, 760)
+        self._fit_start_window(restored=geo is not None and self.cfg["startup_size"] != "specified"
+                               and self.cfg["remember_geometry"])
         if self.cfg["remember_mute"]:
             self.engine.mpv.mute = self.settings.value("mute", "false") in (True, "true")
         self._set_loaded(False)
@@ -406,9 +509,9 @@ class MainWindow(QMainWindow):
         b.seek.loop_clear_requested.connect(self._clear_loop_from_timeline)
         b.seek.loop_moved.connect(self._loop_dragged)
         b.seek.loop_hint.connect(lambda: self.toast.show_message("Click the same spot again to clear the A-B loop"))
-        b.play.clicked.connect(self.play_pause)
-        b.back.clicked.connect(lambda: e.skip(-self.cfg["skip_back"]))
-        b.fwd.clicked.connect(lambda: e.skip(self.cfg["skip_fwd"]))
+        b.play.clicked.connect(lambda: self._media_key(0xB3) if getattr(self, "pc_audio", None) else self.play_pause())
+        b.back.clicked.connect(lambda: self._media_key(0xB1) if getattr(self, "pc_audio", None) else e.skip(-self.cfg["skip_back"]))
+        b.fwd.clicked.connect(lambda: self._media_key(0xB0) if getattr(self, "pc_audio", None) else e.skip(self.cfg["skip_fwd"]))
         e.title_changed.connect(self._on_media_title)
         b.full.clicked.connect(self.toggle_fullscreen)
         b.mini.clicked.connect(self.toggle_mini)
@@ -418,6 +521,13 @@ class MainWindow(QMainWindow):
         e.speed_changed.connect(b.speed.set_speed)
         b.subs.clicked.connect(lambda: self._popup(self._tracks_menu(), b.subs))
         b.more.clicked.connect(lambda: self._popup(self._more_menu(), b.more))
+        b.shuffle.clicked.connect(lambda: self._pc_mode_click("shuffle") if getattr(self, "pc_audio", None) else self.toggle_shuffle())
+        b.repeat.clicked.connect(lambda: self._pc_mode_click("repeat") if getattr(self, "pc_audio", None) else self.cycle_repeat())
+        b.vis.clicked.connect(lambda: self.cycle_visualizer(1))
+        b.vis.customContextMenuRequested.connect(lambda _p: self._vis_menu())
+        from PySide6.QtGui import QShortcut
+        QShortcut(QKeySequence("V"), self, activated=lambda: b.vis.isVisible() and self.cycle_visualizer(1))
+        QShortcut(QKeySequence("Shift+V"), self, activated=lambda: b.vis.isVisible() and self.cycle_visualizer(-1))
         self.prev_btn.clicked.connect(lambda: self.play_neighbor(-1))
         self.next_btn.clicked.connect(lambda: self.play_neighbor(1))
         self.caption.minimize.clicked.connect(self.showMinimized)
@@ -440,10 +550,10 @@ class MainWindow(QMainWindow):
         e, c = self.engine, self.cfg
         self.act_open = act("open", "Open file(s)…", ["Ctrl+O"], self.open_dialog)
         act("play_pause", "Play / pause", ["Space", "K", "Media Play"], self.play_pause)
-        act("seek_back", "Jump back (arrow step)", ["Left", "J"], lambda: e.skip(-c["arrow_step"]))
-        act("seek_fwd", "Jump forward (arrow step)", ["Right", "L"], lambda: e.skip(c["arrow_step"]))
-        act("skip_back", "Back button jump", ["Shift+Left"], lambda: e.skip(-c["skip_back"]))
-        act("skip_fwd", "Forward button jump", ["Shift+Right"], lambda: e.skip(c["skip_fwd"]))
+        act("seek_back", "Jump back (arrow step)", ["Left", "J"], lambda: self._pc_or(0xB1, lambda: e.skip(-c["arrow_step"])))
+        act("seek_fwd", "Jump forward (arrow step)", ["Right", "L"], lambda: self._pc_or(0xB0, lambda: e.skip(c["arrow_step"])))
+        act("skip_back", "Back button jump", ["Shift+Left"], lambda: self._pc_or(0xB1, lambda: e.skip(-c["skip_back"])))
+        act("skip_fwd", "Forward button jump", ["Shift+Right"], lambda: self._pc_or(0xB0, lambda: e.skip(c["skip_fwd"])))
         act("vol_up", "Volume up", ["Up"], lambda: self.nudge_volume(c["volume_step"]))
         act("vol_down", "Volume down", ["Down"], lambda: self.nudge_volume(-c["volume_step"]))
         act("mute", "Mute", ["M"], e.toggle_mute)
@@ -500,6 +610,7 @@ class MainWindow(QMainWindow):
     def stop(self):
         if not self.engine.path:
             return
+        self._stop_visualizer()
         self._keep_awake(False)
         self._remember_position(force=True)
         self.engine.mpv.command("stop")
@@ -512,6 +623,22 @@ class MainWindow(QMainWindow):
             size = (int(self.cfg["startup_w"]), int(self.cfg["startup_h"])) \
                 if self.cfg["startup_size"] == "specified" else (1280, 760)
             self.resize(*size)
+
+    def _fit_start_window(self, restored):
+        """Open big enough to show the whole start page (logo and pills), never bigger than the screen, and
+        centred unless the last position was restored. Sizes are in Qt's scaled pixels, so this holds at any
+        Windows text size."""
+        area = self.screen().availableGeometry()
+        w, h = self.width(), self.height()
+        if w < area.width() * 0.6 or h < area.height() * 0.6:  # too small to show the start page properly
+            w = int(area.width() * 0.7)
+            h = int(w * 9 / 16) + (self.menuBar().height() if self.menuBar().isVisible() else 0)
+        w, h = min(w, area.width() - 20), min(h, area.height() - 20)
+        self.resize(w, h)
+        frame = self.frameGeometry()
+        on_screen = area.intersects(frame) and area.contains(frame.center())
+        if not restored or not on_screen:
+            self.move(area.left() + (area.width() - frame.width()) // 2, area.top() + (area.height() - frame.height()) // 2)
 
     def fit_to_video(self, scale):
         w = self.engine.mpv._get_property("dwidth") if self.engine.path else None
@@ -612,6 +739,7 @@ class MainWindow(QMainWindow):
         """Re-read app-side preferences (mpv-side ones are pushed by settings.apply_to_mpv)."""
         c = self.cfg
         QTimer.singleShot(0, self.update_share)
+        QTimer.singleShot(0, self._apply_visualizer)  # Options-page changes take effect now, not on the next file
         self.hide_timer.setInterval(int(c["hide_delay"] * 1000))
         overrides = c.values.get("keys", {})
         for aid, (a, keys) in self.actions_by_id.items():
@@ -620,10 +748,7 @@ class MainWindow(QMainWindow):
                 a.setShortcuts([QKeySequence(seq)] + [QKeySequence(k) for k in keys[1:]] if seq else [])
             else:
                 a.setShortcuts([QKeySequence(k) for k in keys])
-        self.bar.back.set_skip(c["skip_back"], back=True)
-        self.bar.fwd.set_skip(c["skip_fwd"], back=False)
-        self.bar.back.setToolTip(f"Back {c['skip_back']} seconds")
-        self.bar.fwd.setToolTip(f"Forward {c['skip_fwd']} seconds")
+        self._sync_transport()
         self.toast.enabled = c["toast"]
         self.toast.set_style("Segoe UI", c["osd_size"], "#FFFFFF")  # only the size is adjustable: the look stays
         from . import widgets as _w
@@ -653,9 +778,13 @@ class MainWindow(QMainWindow):
         if self.engine.path:
             self._show_times()
         self.bar.title.setStyleSheet(f"color: {c['title_color'] or '#FFFFFF'};")
+        _tf = ui_font(int(c["title_size"] or 32), QFont.Weight.Light)  # default look is 32 px Segoe UI Light
+        if c["title_font"] and c["title_font"] != "Segoe UI":
+            _tf.setFamily(c["title_font"]); _tf.setWeight(QFont.Weight.Normal)
+        self.bar.title.setFont(_tf)
         if self.mini_geometry is None:
             self._set_topmost(self._topmost_wanted())
-        self.menuBar().setVisible(bool(c["show_menubar"]) and not self.isFullScreen())
+        self.menuBar().setVisible(bool(c["show_menubar"]) and not self.in_fullscreen)
         self._layout()
         self._update_neighbors()
         self._sync_ab()  # repeat on/off changes what an A-only marker does
@@ -665,16 +794,18 @@ class MainWindow(QMainWindow):
     def _sync_border(self):
         """Borderless window, like mpv's Window > Border: same size and place, no title bar or frame."""
         want = bool(self.cfg["borderless"])
-        if want == self.borderless or self.isFullScreen():
+        if want == self.borderless or self.in_fullscreen:
             return  # full screen is already frameless; exit_fullscreen re-syncs
         self.borderless = want
         if not self.isVisible():  # at startup: just set the flag before the first show
             self.setWindowFlag(Qt.WindowType.FramelessWindowHint, want)
             return
-        client = self.geometry()  # the video area on screen; keep it exactly where it is
         maximized = self.isMaximized()
+        # The video area on screen; keep it exactly where it is (a maximized window keeps its restore size).
+        client = self.normalGeometry() if maximized else self.geometry()
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, want)  # Windows recreates the native window
         if maximized:
+            self.setGeometry(client)
             self.showMaximized()
         else:
             self.show()
@@ -926,8 +1057,22 @@ class MainWindow(QMainWindow):
                                 if self.share_now else "Stopped sharing what's playing")
 
     # Capture: webcams and the desktop, shown live ------------------------------------------------------------
+    _camera_cache = None  # filled once by a background scan; menus read it so startup never waits on FFmpeg
+
     @staticmethod
     def capture_devices():
+        """Cached camera names. The first call starts a background scan and returns [] until it finishes."""
+        cls = MainWindow
+        if cls._camera_cache is None:
+            cls._camera_cache = []
+            import threading
+            def scan():
+                cls._camera_cache = cls._scan_capture_devices()
+            threading.Thread(target=scan, daemon=True).start()
+        return cls._camera_cache
+
+    @staticmethod
+    def _scan_capture_devices():
         """Names of the cameras Windows offers (DirectShow), via the bundled FFmpeg's device list."""
         import subprocess
         from ..dupes.fingerprint import find_tool
@@ -1387,8 +1532,35 @@ class MainWindow(QMainWindow):
         v = max(lo, v) if lo is not None else v
         v = min(hi, v) if hi is not None else v
         m._set_property(prop, round(v, 3))
+        if prop == "sub-delay":
+            self._save_sub_delay(v)
         if label:
             self.toast.show_message(f"{label} {fmt.format(v)}")
+
+    # Subtitle delay is remembered per file (Will 2026-11-16: a 5-second offset had to be redone every time)
+    def _save_sub_delay(self, v):
+        if not self.engine.path:
+            return
+        d = dict(self.settings.value("sub_delays", {}) or {})
+        key = self.engine.path.lower()
+        if abs(v) < 0.001:
+            d.pop(key, None)
+        else:
+            d[key] = round(float(v), 3)
+        self.settings.setValue("sub_delays", d)
+
+    def set_sub_delay(self, v):
+        self.engine.mpv._set_property("sub-delay", float(v))
+        self._save_sub_delay(v)
+
+    def _restore_sub_delay(self, path):
+        v = float((dict(self.settings.value("sub_delays", {}) or {})).get(str(path).lower(), 0) or 0)
+        try:
+            self.engine.mpv._set_property("sub-delay", v)  # 0 for other files: a delay belongs to one file
+        except Exception:
+            return
+        if v:
+            self.toast.show_message(f"Subtitle delay restored {v:+.1f} s")
 
     def video_frame_mode(self):
         return self.cfg["video_frame"]
@@ -1605,6 +1777,11 @@ class MainWindow(QMainWindow):
         self.folder_sort(path.parent)  # read Explorer's sort for this folder now, while it's likely open
         self._add_recent(path)
         self._remember_position(force=True)  # the file we're leaving
+        if getattr(self, "pc_audio", None):
+            self._pause_external()            # don't leave Spotify (etc.) playing under the file you just opened
+        self._leave_pc_audio(reapply=False)   # opening a file ends PC-audio mode (QA M3)
+        self._stop_visualizer()
+        self.video.set_engine(self.engine)  # real video needs its render context before loadfile
         if not self.cfg["keep_speed"] and self.engine.path:
             self.engine.set_speed(1.0)
         self.prompt.hide()
@@ -1627,6 +1804,7 @@ class MainWindow(QMainWindow):
         self.loop = {"a": None, "b": None}  # A-B markers belong to one file...
         self._sync_ab()
         self._restore_loop(path)  # ...and come back when that file is opened again
+        self._restore_sub_delay(path)
         self._set_title(path.stem)
         self._set_loaded(True)
         self.show_chrome()
@@ -1636,6 +1814,9 @@ class MainWindow(QMainWindow):
             self.toggle_fullscreen()
 
     def play_pause(self):
+        if getattr(self, "pc_audio", None):  # PC-audio mode: Space plays / pauses whatever the PC is playing
+            self._media_key(0xB3)
+            return
         if self.prompt.isVisible():  # Space / play while the card is up means "Continue"
             self._resume_choice(True)
         else:
@@ -1681,6 +1862,9 @@ class MainWindow(QMainWindow):
         return nxt
 
     def play_neighbor(self, step):
+        if getattr(self, "pc_audio", None):  # PgUp / PgDn: previous / next track in the playing app
+            self._media_key(0xB0 if step > 0 else 0xB1)
+            return
         if not self.engine.path:
             return
         nxt = self._neighbor(step, self.folder_sort(Path(self.engine.path).parent))
@@ -1740,6 +1924,14 @@ class MainWindow(QMainWindow):
 
     def _update_neighbors(self):
         show = self.chrome_visible and self.cfg["show_chevrons"]
+        if getattr(self, "pc_audio", None):  # PC-audio mode: the edge arrows skip tracks in the playing app
+            self.prev_btn.setToolTip("Previous track (the app playing on this PC)")
+            self.next_btn.setToolTip("Next track (the app playing on this PC)")
+            self.prev_btn.setVisible(show)
+            self.next_btn.setVisible(show)
+            return
+        self.prev_btn.setToolTip("Previous in folder (PgUp)")
+        self.next_btn.setToolTip("Next in folder (PgDn)")
         spec = self.current_sort or playlist.NAME_SORT  # cached: checking Explorer on every mouse move is too slow
         self.prev_btn.setVisible(bool(self._neighbor(-1, spec)) and show)
         self.next_btn.setVisible(bool(self._neighbor(1, spec)) and show)
@@ -1895,9 +2087,316 @@ class MainWindow(QMainWindow):
         if not self.drag360_timer.isActive():
             self.drag360_timer.start()  # at most ~30 updates a second
 
+    def cycle_visualizer(self, step):
+        """One click on the visualizer button: the next style (skipping Off), applied right away."""
+        from ..settings import VISUALIZERS
+        keys = [k for k in VISUALIZERS if k != "off"]
+        cur = self.cfg["visualizer"]
+        i = keys.index(cur) if cur in keys else -1
+        self.set_visualizer(keys[(i + step) % len(keys)])
+
+    def set_visualizer(self, key):
+        from ..settings import VISUALIZERS
+        self.cfg.values["visualizer"] = key
+        self.cfg.save()
+        self.bar.vis.setText(f"◉  {VISUALIZERS.get(key, ('',))[0]}")  # the name updates instantly
+        # Fast clicking: only the style you land on gets built (each build takes the picture a moment)
+        self._vis_token = getattr(self, "_vis_token", 0) + 1
+        tok = self._vis_token
+        QTimer.singleShot(300, lambda: tok == self._vis_token and self._apply_visualizer())
+
+    def _vis_menu(self):
+        from ..settings import VISUALIZERS
+        m = dark_menu(self)
+        for key, (label, _g) in VISUALIZERS.items():
+            a = m.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.cfg["visualizer"] == key)
+            a.triggered.connect(lambda _c=False, k=key: self.set_visualizer(k))
+        self._popup(m, self.bar.vis)
+
+    def _sync_transport(self):
+        """Skip buttons show the chosen seconds; shuffle / repeat show their state (red = on)."""
+        c, b = self.cfg, self.bar
+        b.back.set_skip(c["skip_back"], back=True)
+        b.fwd.set_skip(c["skip_fwd"], back=False)
+        b.back.setToolTip(f"Back {c['skip_back']} seconds")
+        b.fwd.setToolTip(f"Forward {c['skip_fwd']} seconds")
+        b.play.set_glyph(Glyph.PLAY if self.paused else Glyph.PAUSE)
+        b.shuffle.active = c["folder_order"] == "shuffle"
+        b.shuffle.setToolTip("Shuffle: on (click to turn off)" if b.shuffle.active else "Shuffle: off (click to turn on)")
+        b.shuffle.update()
+        if c["loop_file"] == "inf":
+            b.repeat.set_glyph(""); b.repeat.active = True; tip = "Repeat: this file (click to turn off)"
+        elif c["after_playback"] == "next_loop":
+            b.repeat.set_glyph(""); b.repeat.active = True; tip = "Repeat: whole folder (click for this file only)"
+        else:
+            b.repeat.set_glyph(""); b.repeat.active = False; tip = "Repeat: off (click to repeat the folder)"
+        b.repeat.setToolTip(tip)
+        b.repeat.update()
+
+    def toggle_shuffle(self):
+        """Shuffle = the folder plays in random order; turning it off goes back to the order used before."""
+        if self.cfg["folder_order"] == "shuffle":
+            self.set_prefs({"folder_order": self.settings.value("order_before_shuffle", "explorer")})
+            self.toast.show_message("Shuffle off")
+        else:
+            self.settings.setValue("order_before_shuffle", self.cfg["folder_order"])
+            self.set_prefs({"folder_order": "shuffle"})
+            self.toast.show_message("Shuffle on")
+        self._update_neighbors()
+
+    def cycle_repeat(self):
+        """Off -> repeat the whole folder -> repeat this file -> off, like a music app's repeat button."""
+        c = self.cfg
+        if c["loop_file"] == "inf":
+            self.set_prefs({"loop_file": "no", "after_playback": "next"})
+            self.toast.show_message("Repeat off")
+        elif c["after_playback"] == "next_loop":
+            self.set_prefs({"loop_file": "inf"})
+            self.toast.show_message("Repeat this file")
+        else:
+            self.set_prefs({"after_playback": "next_loop", "loop_file": "no"})
+            self.toast.show_message("Repeat the whole folder")
+
+    def _pc_session(self, action=None):
+        """Windows' "now playing" session (Spotify, a browser tab...). With an action, run it; returns the
+        session's shuffle/repeat support and state, or None when nothing is playing or winrt isn't there."""
+        try:
+            import asyncio
+            from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as M
+
+            async def go():
+                s = (await M.request_async()).get_current_session()
+                if s is None:
+                    return None
+                if action:
+                    if await action(s) is False:      # the app refused the change (QA R4)
+                        return None
+                i = s.get_playback_info()
+                c = i.controls
+                return {"can_shuffle": bool(c.is_shuffle_enabled), "can_repeat": bool(c.is_repeat_enabled),
+                        "shuffle": bool(i.is_shuffle_active), "repeat": int(i.auto_repeat_mode or 0),
+                        "playing": int(i.playback_status or 0) == 4}  # 4 = Playing
+            async def bounded():
+                return await asyncio.wait_for(go(), 2.0)  # a slow/hung media session never stalls us long
+            return asyncio.run(bounded())
+        except Exception as exc:
+            log("media session:", exc)
+            return None
+
+    def _pc_sync_modes(self, info=None):
+        """PC-audio mode: shuffle / repeat only appear when the playing app lets Windows control them
+        (Spotify's web player doesn't; some apps do)."""
+        if not getattr(self, "pc_audio", None):
+            return
+        if info is None:
+            # Ask Windows off the GUI thread (QA M5): a slow media session must not freeze the window. The answer
+            # comes back through a signal; a reply that arrives after PC-audio mode ended is ignored.
+            if getattr(self, "_pc_sync_busy", None) == getattr(self, "_pc_gen", 0):
+                return
+            self._pc_sync_busy = getattr(self, "_pc_gen", 0)     # busy for THIS visit only
+            self._media_job(lambda: self._pc_session(), tag="sync")
+            return
+        b = self.bar
+        b.shuffle.setVisible(bool(info and info["can_shuffle"]))
+        b.repeat.setVisible(bool(info and info["can_repeat"]))
+        b.play.set_glyph(Glyph.PAUSE if info and info.get("playing") else Glyph.PLAY)
+        if info:
+            b.shuffle.active = info["shuffle"]; b.shuffle.update()
+            b.repeat.set_glyph("" if info["repeat"] == 1 else "")
+            b.repeat.active = info["repeat"] != 0; b.repeat.update()
+
+    def _media_job(self, fn, tag=""):
+        """Run a Windows media-session call on the one media worker thread (QA R2 M5): jobs run in order (FIFO),
+        each bounded by _pc_session's 2 s timeout, and the answer comes back on the GUI thread tagged with the
+        PC-audio 'generation', so a reply that belongs to an earlier visit to PC-audio mode is thrown away."""
+        import queue
+        if not hasattr(self, "_media_q"):
+            self._media_q = queue.Queue()
+            self._pc_relay = _PcRelay(self)
+            self._pc_relay.done.connect(self._pc_sync_result)
+            relay, q = self._pc_relay, self._media_q
+
+            def worker():
+                while True:
+                    gen, tag, job = q.get()
+                    if gen != getattr(self, "_pc_gen", 0):      # queued before PC-audio mode was left: drop it
+                        relay.done.emit((gen, tag, None))
+                        continue
+                    try:
+                        out = job()
+                    except Exception as exc:
+                        log("media job:", exc)
+                        out = None
+                    relay.done.emit((gen, tag, out))
+            threading.Thread(target=worker, daemon=True).start()
+        self._media_q.put((getattr(self, "_pc_gen", 0), tag, fn))
+
+    def _pc_sync_result(self, payload):
+        gen, tag, info = payload
+        if gen != getattr(self, "_pc_gen", 0) or not getattr(self, "pc_audio", None):
+            return                                   # stale reply: must not touch the current visit's state
+        if tag == "sync":
+            self._pc_sync_busy = None
+        if tag == "mode" and info is None:
+            self.toast.show_message("The playing app didn't accept that (or couldn't be reached)")
+        if tag in ("sync", "mode"):
+            self._pc_sync_modes(info or {})          # nothing playing / unsupported: hide shuffle & repeat
+
+    def _pc_mode_click(self, which):
+        """Shuffle / repeat in PC-audio mode. Reading the state and changing it both happen on the media worker,
+        so the window never waits on Windows (QA R2 M5)."""
+        def job():
+            info = self._pc_session()
+            if not info:
+                return None
+            if which == "shuffle":
+                act = lambda s: s.try_change_shuffle_active_async(not info["shuffle"])
+            else:  # off -> repeat all (2) -> repeat one (1) -> off
+                nxt = {0: 2, 2: 1, 1: 0}.get(info["repeat"], 0)
+                from winrt.windows.media import MediaPlaybackAutoRepeatMode as Mode
+                act = lambda s: s.try_change_auto_repeat_mode_async(Mode(nxt))
+            return self._pc_session(act)
+        self._media_job(job, tag="mode")
+
+    def _pc_or(self, vk, normal):
+        """Keyboard shortcuts: in PC-audio mode the arrows skip tracks in the playing app, otherwise they seek."""
+        if getattr(self, "pc_audio", None):
+            self._media_key(vk)
+        else:
+            normal()
+
+    def _media_key(self, vk):
+        """Control whatever the PC is playing (Spotify, a browser tab...): B3 play/pause, B1 previous, B0 next.
+        Talks to Windows' "now playing" session directly (key presses aimed at our own window never reached
+        the app for next/previous); falls back to a media key press if that isn't available."""
+        import threading
+
+        def run():
+            try:
+                import asyncio
+                from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as M
+
+                async def go():
+                    s = (await M.request_async()).get_current_session()
+                    if s is None:
+                        return False
+                    call = {0xB3: s.try_toggle_play_pause_async, 0xB1: s.try_skip_previous_async,
+                            0xB0: s.try_skip_next_async}[vk]
+                    return await call()
+
+                async def bounded():
+                    return await asyncio.wait_for(go(), 2.0)   # a stalled app can't block the media worker
+                if asyncio.run(bounded()):
+                    return
+                log("media session: the app refused the action; sending a media key instead")
+            except Exception as exc:
+                log("media session:", exc)
+            u = ctypes.windll.user32
+            u.keybd_event(vk, 0, 1, 0)        # KEYEVENTF_EXTENDEDKEY
+            u.keybd_event(vk, 0, 1 | 2, 0)    # + KEYEVENTF_KEYUP
+        self._media_job(run, tag="key")              # same FIFO worker as every other media-session call
+        if vk == 0xB3:  # show the new play / pause state once the app has reacted
+            QTimer.singleShot(500, self._pc_sync_modes)
+            QTimer.singleShot(1500, self._pc_sync_modes)
+
+    def _pause_external(self):
+        """Pause (never toggle) whatever the PC is playing. Runs on its own short-lived thread, bounded to 2 s,
+        because leaving PC-audio mode makes the media worker drop older jobs."""
+        def run():
+            try:
+                import asyncio
+                from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as M
+
+                async def go():
+                    s = (await M.request_async()).get_current_session()
+                    if s is not None:
+                        await s.try_pause_async()
+                asyncio.run(asyncio.wait_for(go(), 2.0))
+            except Exception as exc:
+                log("pause external:", exc)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _leave_pc_audio(self, reapply=True):
+        """The one way out of PC-audio mode (QA M3): stop the stream and timers, drop a pending click, put the
+        normal controls and the start page back."""
+        if not getattr(self, "pc_audio", None):
+            return
+        try:
+            self.pc_audio.stop()
+        except Exception as exc:
+            log("pc audio stop:", exc)
+        self.pc_audio = None
+        self._pc_gen = getattr(self, "_pc_gen", 0) + 1      # replies still in flight now count as stale
+        if hasattr(self, "pc_click_timer"):
+            self.pc_click_timer.stop()
+        if hasattr(self, "pc_modes_timer"):
+            self.pc_modes_timer.stop()
+        self._pc_sync_busy = False
+        self._stop_visualizer()
+        self.bar.vis.setVisible(False)
+        self.bar.set_visualize_only(False)
+        self._sync_transport()
+        self.bar.setVisible(bool(self.engine.path))
+        if not self.engine.path and hasattr(self, "welcome"):
+            self.welcome.show()
+        self._update_neighbors()
+        self.video.set_engine(self.engine)
+        if reapply:
+            QTimer.singleShot(0, self._apply_visualizer)
+
+    def toggle_pc_audio(self):
+        """Visualize what the PC is playing (Spotify etc.). Turning it on pauses the player's own file."""
+        if getattr(self, "pc_audio", None):
+            self._leave_pc_audio()
+            return
+        from ..pc_audio import PcAudioStream
+        try:
+            self.pc_audio = PcAudioStream().start()
+            self._pc_gen = getattr(self, "_pc_gen", 0) + 1
+        except Exception as exc:
+            log("pc audio:", exc); self.pc_audio = None
+            return
+        try: self.engine.mpv.pause = True
+        except Exception: pass
+        if self.cfg["visualizer"] == "off":
+            self.cfg.values["visualizer"] = "spectrum"; self.cfg.save()
+        if hasattr(self, "welcome"): self.welcome.hide()
+        self.bar.setVisible(True)  # no file is open, but the visualizer button lives on the bar
+        self.bar.set_visualize_only(True)
+        if not hasattr(self, "pc_modes_timer"):
+            self.pc_modes_timer = QTimer(self, interval=3000)
+            self.pc_modes_timer.timeout.connect(self._pc_sync_modes)
+        self.pc_modes_timer.start()
+        self._pc_sync_modes()
+        self._apply_visualizer()
+        self._update_neighbors()
+
     def _apply_visualizer(self):
         """Music files with no picture get the chosen visualizer; anything with real video (or cover art) doesn't."""
+        self._dive_start = time.monotonic()  # Mandelbrot dive restarts itself before it bottoms out
+        if not hasattr(self, "dive_timer"):
+            self.dive_timer = QTimer(self, interval=2000)
+            self.dive_timer.timeout.connect(self._check_dive)
+            self.dive_timer.start()
         from ..settings import VISUALIZERS
+        if getattr(self, "pc_audio", None):      # PC-audio mode: the stream is the music, nothing to sync to
+            label, graph = VISUALIZERS.get(self.cfg["visualizer"], VISUALIZERS["spectrum"])
+            if not graph:                             # "Off" makes no sense here: show the spectrum (QA M2)
+                label, graph = VISUALIZERS["spectrum"]
+            self.bar.vis.setVisible(True); self.bar.vis.setText(f"◉  {label}")
+            if self.visualizer is None:
+                self.visualizer = VisualizerPlayer()
+            self.video.set_engine(self.visualizer)
+            self.vis_sync.stop()
+            try:
+                self.visualizer.stop()
+                self.visualizer.show(self.pc_audio.url, f"[aid1]asplit[ao][a];{graph};[v]format=yuv420p[vo]",
+                                     0, False, 1.0, self.pc_audio.mpv_options())
+            except Exception as exc:
+                log("pc audio visualizer:", exc)
+            return
         m = self.engine.mpv
         try:
             tracks = m._get_property("track-list") or []
@@ -1905,13 +2404,69 @@ class MainWindow(QMainWindow):
             return
         picture = any(t.get("type") == "video" for t in tracks)
         audio = any(t.get("type") == "audio" for t in tracks)
-        graph = VISUALIZERS.get(self.cfg["visualizer"], VISUALIZERS["off"])[1]
+        label, graph = VISUALIZERS.get(self.cfg["visualizer"], VISUALIZERS["off"])
+        self.bar.vis.setVisible(audio and not picture)
+        self.bar.vis.setText(f"◉  {label}")
+        music = audio and not any(t.get("type") == "video" and not t.get("albumart") for t in tracks)
+        self.bar.shuffle.setVisible(music)  # shuffle / repeat are for music only, not videos
+        self.bar.repeat.setVisible(music)
         want = f"[aid1]asplit[ao][a];{graph};[v]format=yuv420p[vo]" if graph and audio and not picture else ""
         try:
-            if (m._get_property("lavfi-complex") or "") != want:
-                m["lavfi-complex"] = want
+            # The audio mpv must never own the visualizer graph: rebuilding it can
+            # block the [ao] branch while a CPU-heavy picture filter initializes.
+            if m._get_property("lavfi-complex"):
+                m["lavfi-complex"] = ""
+            if not want:
+                self._stop_visualizer()
+                if picture:
+                    self.video.set_engine(self.engine)
+                return
+            if self.visualizer is None:
+                self.visualizer = VisualizerPlayer()
+            self.video.set_engine(self.visualizer)
+            self.visualizer.show(self.engine.source, want,
+                                 float(m._get_property("time-pos") or 0),
+                                 bool(m.pause), float(m.speed or 1))
+            self.vis_sync.start()
         except Exception as exc:
             log("visualizer:", exc)
+
+    def _check_dive(self):
+        """Mandelbrot dive: settings chains 20 cross-dissolving dives (~9 min). After the last one, reload the
+        chain. Timer only: grabbing frames to look for flatness made the dive hitch."""
+        if self.cfg["visualizer"] != "mandeldive" or not self.visualizer or not self.visualizer.path:
+            return
+        from ..settings import DIVE_COUNT, DIVE_STEP
+        if time.monotonic() - getattr(self, "_dive_start", 0) > DIVE_COUNT * DIVE_STEP:
+            self.visualizer.stop()
+            self._apply_visualizer()
+
+    def _stop_visualizer(self):
+        self.vis_sync.stop()
+        if self.visualizer:
+            self.visualizer.stop()
+            self.video.update()
+
+    def _sync_visualizer(self):
+        if not self.visualizer or not self.visualizer.path:
+            return
+        try:
+            self.visualizer.check_errors()
+            main, vis = self.engine.mpv, self.visualizer.mpv
+            paused = bool(main.pause)
+            if bool(vis.pause) != paused:
+                vis.pause = paused
+            speed = float(main.speed or 1)
+            if abs(float(vis.speed or 1) - speed) > 0.001:
+                vis.speed = speed
+            pos, vpos = main._get_property("time-pos"), vis._get_property("time-pos")
+            now = time.monotonic()
+            if pos is not None and vpos is not None and abs(float(pos) - float(vpos)) > 0.75 \
+                    and now - self._last_vis_seek > 1.0:
+                vis.seek(float(pos), "absolute+exact")
+                self._last_vis_seek = now
+        except Exception as exc:
+            log("visualizer sync:", exc)
 
     def _on_loaded(self, path):
         self.loaded_ok = path == self.engine.path
@@ -2004,7 +2559,7 @@ class MainWindow(QMainWindow):
         want = self._sub_lang()
         tracks = [t for t in self.engine.tracks("sub")
                   if not str(t.get("lang") or "") or str(t.get("lang")).lower().startswith(want)]
-        if "full" in self._wanted_subs():
+        if "full" in self._wanted_subs() or self._audio_is_foreign((self.cfg["audio_lang"] or want)[:2]):
             pick = next((t for t in tracks if not self._is_forced(t)), None)
         else:
             pick = None
@@ -2012,6 +2567,16 @@ class MainWindow(QMainWindow):
             pick = next((t for t in tracks if self._is_forced(t)), None)
         if pick is not None:
             self.engine.select_track("sub", pick["id"], remember=False)
+
+    def _audio_is_foreign(self, want):
+        """True when the playing audio is tagged as another language (e.g. a Japanese-only anime), so full
+        subtitles come on by themselves. Untagged audio counts as your language. (Will 2026-11-16)"""
+        try:
+            audio = next((t for t in self.engine.tracks("audio") if t.get("selected")), None)
+        except Exception:
+            return False
+        lang = str((audio or {}).get("lang") or "").lower()
+        return bool(lang) and lang not in ("und", "mul", "zxx") and not lang.startswith(want[:2])
 
     def _ask_quality(self, video, kinds):
         """Let the user pick how accurate (and how slow) the offline scan is. Returns a QUALITY key or None."""
@@ -2052,6 +2617,7 @@ class MainWindow(QMainWindow):
         self._subs_bridge = getattr(self, "_subs_bridge", None) or _SubsBridge(self._foreign_subs_done)
         bridge, c = self._subs_bridge, self.cfg
         self._subs_job = video
+        self._subs_manual = not quiet  # only a search the user started may switch the visible track
         names = {"forced": "foreign-dialogue subtitles", "full": "subtitles"}
 
         def work():
@@ -2061,7 +2627,8 @@ class MainWindow(QMainWindow):
                     for kind in kinds:
                         try:
                             path, left = foreign_subs.find_online(video, lang, c["opensubs_key"], c["opensubs_user"],
-                                                                  c["opensubs_pass"], full=kind == "full")
+                                                                  c["opensubs_pass"], full=kind == "full",
+                                                                  fallback=not quiet and "full" not in kinds)
                             paths.append(str(path))
                             notes.append(names[kind])
                         except foreign_subs.SubsError as e:
@@ -2123,10 +2690,22 @@ class MainWindow(QMainWindow):
             for path in paths:
                 self.engine.mpv.command("sub-add", path, "auto")
             self._force_foreign_subs()
+            for path in paths:  # new full subtitles replace the ones bundled with the video (Will 2026-11-16)
+                if ".forced." not in path and getattr(self, "_subs_manual", False):
+                    tracks = self.engine.mpv.track_list or []
+                    sid = next((t["id"] for t in tracks if t.get("type") == "sub"
+                                and (t.get("external-filename") or "").lower() == path.lower()), None)
+                    if sid is not None:
+                        self.engine.mpv.sid = sid
 
     def _auto_find_foreign_subs(self):
         if "://" in (self.engine.path or ""):
             return  # dvd://, bd://, network streams: not a file, so no OpenSubtitles hash and no Whisper scan
+        try:  # music and voice files (no picture) never need subtitles: no searching, no "can't look up" popups
+            if not any(t.get("type") == "video" and not t.get("albumart") for t in self.engine.mpv._get_property("track-list") or []):
+                return
+        except Exception:
+            pass
         if not (self.cfg["force_foreign_subs"] or "full" in self._wanted_subs()):
             return
         if self.engine.path.lower() in self._subs_off_files():
@@ -2325,6 +2904,7 @@ class MainWindow(QMainWindow):
             self._sync_ab()
         if self.cfg["loop_file"] == "inf":
             return
+        self._stop_visualizer()
         if self.after_once != "nothing":  # After Playback > Once: exit, shut down, lock...
             QTimer.singleShot(200, self._run_after_once)
             return
@@ -2355,6 +2935,30 @@ class MainWindow(QMainWindow):
 
     # Volume / speed / frame --------------------------------------------------------------------------------
     def nudge_volume(self, delta):
+        if getattr(self, "pc_audio", None):
+            from ..settings import PAID
+            if not PAID:  # app-volume control is a paid 2.0 feature
+                return
+            # PC-audio mode: turn the volume of the app that's making the sound (Spotify, a browser tab...) in
+            # Windows' per-app mixer. The Windows master volume didn't change what PC-audio mode hears.
+            try:
+                import os
+                from pycaw.pycaw import AudioUtilities
+                level = None
+                for sess in AudioUtilities.GetAllSessions():
+                    proc = sess.Process
+                    if proc is None or proc.pid == os.getpid() or sess.State != 1:  # 1 = playing right now
+                        continue
+                    vol = sess.SimpleAudioVolume
+                    level = min(1.0, max(0.0, vol.GetMasterVolume() + delta / 100))
+                    vol.SetMasterVolume(level, None)
+                if level is not None:
+                    self.toast.show_message(f"Music volume {int(round(level * 100))}")
+                else:
+                    self.toast.show_message("No app is playing sound")
+            except Exception as exc:
+                log("app volume:", exc)
+            return
         self.engine.set_volume(self.engine.volume + delta)
         self.toast.show_message(f"Volume {int(round(self.engine.volume))}")
 
@@ -2496,7 +3100,7 @@ class MainWindow(QMainWindow):
             return
         if not self.chrome_visible:
             self.chrome_visible = True
-            self.bar.setVisible(bool(self.engine.path))
+            self.bar.setVisible(bool(self.engine.path or getattr(self, "pc_audio", None)))
             self._update_neighbors()
             self._animate(1.0)
         self.hide_timer.stop()
@@ -2505,8 +3109,8 @@ class MainWindow(QMainWindow):
 
     def hide_chrome(self):
         log("hide_chrome path=%s paused=%s flyout=%s" % (bool(self.engine.path), self.paused, self.flyout.isVisible()))
-        if not self.engine.path or self.flyout.isVisible() or self.prompt.isVisible():
-            return
+        if not (self.engine.path or getattr(self, "pc_audio", None)) or self.flyout.isVisible() or self.prompt.isVisible():
+            return  # nothing playing: keep the controls up (PC-audio mode counts as playing, so they fade there too)
         if QApplication.activePopupWidget():  # a menu is open (subtitles, speed…): hiding would close it mid-choice
             self.hide_timer.start()
             return
@@ -2516,7 +3120,11 @@ class MainWindow(QMainWindow):
                 return
         self.chrome_visible = False
         self._animate(0.0)
-        self._drop_orb(False)
+        # Keep the orb down while the pointer still rests in its zone: tucking it away under a still cursor made
+        # it bounce up and down forever (the orb sliding past the pointer counts as a "move" at 150-175% scaling).
+        p = self.stage.mapFromGlobal(self.cursor().pos())
+        if not (0 <= p.x() <= self.stage.width() and 0 <= p.y() <= self.stage.height() / 4):
+            self._drop_orb(False)
         if self.isFullScreen() or self.cfg["hide_cursor_window"]:
             self.video.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -2527,19 +3135,37 @@ class MainWindow(QMainWindow):
         self.fade.setEndValue(target)
         self.fade.start()
 
+    def _held_arrow(self, w):
+        return (w in (self.prev_btn, self.next_btn) and w.isVisible()
+                and w.rect().contains(w.mapFromGlobal(QCursor.pos())))
+
     def _fade_done(self):
         if not self.chrome_visible:
             for w in self.chrome:
-                w.hide()
+                if self._held_arrow(w):
+                    self._watch_arrow(w)
+                else:
+                    w.hide()
+
+    def _watch_arrow(self, w):
+        """Fade a held arrow away once the pointer leaves it (unless the controls came back meanwhile)."""
+        if self.chrome_visible:
+            return
+        if self._held_arrow(w):
+            QTimer.singleShot(250, lambda: self._watch_arrow(w))
+        else:
+            self.effects[w].setOpacity(0.0)
+            w.hide()
 
     # Window modes ------------------------------------------------------------------------------------------
     def toggle_fullscreen(self):
-        if self.isFullScreen():
+        if self.in_fullscreen:
             self.exit_fullscreen()
         else:
             if self.mini_geometry:
                 self.toggle_mini()
             self.was_maximized = self.isMaximized()
+            self.in_fullscreen = True
             self.menuBar().setVisible(False)  # full screen is just the video
             target = self._fullscreen_screen()
             if target is not None and target is not self.screen():
@@ -2565,7 +3191,8 @@ class MainWindow(QMainWindow):
         return None
 
     def exit_fullscreen(self):
-        if self.isFullScreen():
+        if self.in_fullscreen:
+            self.in_fullscreen = False
             self.showMaximized() if self.was_maximized else self.showNormal()
             self._set_topmost(self._topmost_wanted())
             self.menuBar().setVisible(bool(self.cfg["show_menubar"]))
@@ -2624,6 +3251,9 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, ev):
         t = ev.type()
+        if DEBUG and t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            log("MOUSE", int(t), type(obj).__name__, obj.objectName() if hasattr(obj, "objectName") else "",
+                "video" if obj is getattr(self, "video", None) else "")
         if t == QEvent.Type.KeyPress and self._space_fallback(obj, ev):
             return True
         if t == QEvent.Type.Resize and obj is self.stage:
@@ -2658,7 +3288,8 @@ class MainWindow(QMainWindow):
                     self._drag_360(pos)
                 else:
                     self._maybe_drag_window(pos)
-            if pos != self.last_mouse:
+            # a few pixels of jitter isn't movement (high-DPI rounding when a widget slides under a still cursor)
+            if self.last_mouse is None or (pos - self.last_mouse).manhattanLength() > 3:
                 self.last_mouse = pos
                 log("mousemove", type(obj).__name__)
                 self.show_chrome()
@@ -2668,7 +3299,25 @@ class MainWindow(QMainWindow):
             handled = self._video_mouse(t, ev)
             if handled:
                 return True
+        elif t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick)                 and self._clicks_through(obj):
+            # An invisible layer over the picture (seen in PC-audio mode) was taking the clicks: treat them as
+            # clicks on the picture so pause / full screen work anywhere on it.
+            log("click through", type(obj).__name__, obj.objectName())
+            return bool(self._video_mouse(t, ev))
         return super().eventFilter(obj, ev)
+
+    def _clicks_through(self, obj):
+        if not isinstance(obj, QWidget) or obj.window() is not self or obj is self.video:
+            return False
+        if obj.isAncestorOf(self.video) or isinstance(obj, (QAbstractButton, QAbstractSlider, QLineEdit, QMenu)):
+            return False
+        w = obj
+        while w is not None:  # real controls keep their clicks
+            if w in (self.bar, self.caption, self.prompt, self.flyout, self.prev_btn, self.next_btn) or                     (getattr(self, "welcome", None) is w and w.isVisible()) or w is self.menuBar():
+                return False
+            w = w.parentWidget()
+        p = self.video.mapFromGlobal(QCursor.pos())
+        return self.video.rect().contains(p)
 
     def _space_fallback(self, obj, ev):
         """Space must pause and play whatever part of the window has the keyboard. The shortcut normally catches
@@ -2731,8 +3380,35 @@ class MainWindow(QMainWindow):
                 self.longpress_timer.stop()
                 if self.boost_speed is not None or self.rewinding:  # end of a hold (fast-forward / rewind): not a click
                     self._end_hold()
+                elif self.press_pos is not None and not self.drag360_moved and getattr(self, "pc_audio", None):
+                    # PC-audio mode: a single click waits a moment; a second click turns it into the double-click,
+                    # so going full screen never pauses the music (two quick toggles of another app got lost).
+                    if not hasattr(self, "pc_click_timer"):
+                        self.pc_click_timer = QTimer(self, singleShot=True)
+                        self.pc_click_timer.timeout.connect(lambda: self.run_command(self._pc_click_cmd))
+                    if self.pc_click_timer.isActive():
+                        self.pc_click_timer.stop()
+                        dbl = self._slot("left_dbl", ev)
+                        self.run_command(dbl if dbl != "none" else self._slot("left_click", ev))
+                    else:
+                        self._pc_click_cmd = self._slot("left_click", ev)
+                        self.pc_click_timer.start(min(250, QApplication.doubleClickInterval()))  # short wait: clicks feel instant
                 elif self.press_pos is not None and not self.drag360_moved:
-                    self.run_command(self._slot("left_click", ev))
+                    # Some video surfaces (the visualizer in PC-audio mode) never send Qt a double-click event,
+                    # so a second click soon after the first counts as the double-click here.
+                    now, last = time.monotonic(), getattr(self, "_last_click", None)
+                    if last and now - last[0] < QApplication.doubleClickInterval() / 1000 and                             (self.press_pos - last[1]).manhattanLength() < 12:
+                        self._last_click = None
+                        first, dbl = self._slot("left_click", ev), self._slot("left_dbl", ev)
+                        if dbl != "none":
+                            if first == "play_pause" and not self.prompt.isVisible():
+                                self.play_pause()  # undo the single click that came first
+                            self.run_command(dbl)
+                        else:
+                            self.run_command(first)
+                    else:
+                        self._last_click = (now, self.press_pos)
+                        self.run_command(self._slot("left_click", ev))
                 self.press_pos = None
                 self.drag360_from, self.drag360_moved = None, False
             elif b == Btn.RightButton:
@@ -2740,14 +3416,17 @@ class MainWindow(QMainWindow):
                 if not self.right_used:
                     self.show_context_menu(ev.globalPosition().toPoint())
             return True
+        if t == E.MouseButtonDblClick and ev.button() == Btn.LeftButton and getattr(self, "pc_audio", None):
+            return self._video_mouse(E.MouseButtonPress, ev)  # PC-audio mode: the release decides (see above)
         if t == E.MouseButtonDblClick:
             if ev.button() == Btn.LeftButton:
                 first, dbl = self._slot("left_click", ev), self._slot("left_dbl", ev)
                 if dbl != "none":
                     if first == "play_pause" and not self.prompt.isVisible():
-                        self.engine.toggle_pause()  # undo the single click that came first
+                        self.play_pause()  # undo the single click that came first (PC-audio mode: the playing app)
                     self.run_command(dbl)
                 self.press_pos = None  # the release that follows is not another click
+                self._last_click = None
                 self.longpress_timer.stop()
             elif ev.button() in (Btn.MiddleButton, Btn.BackButton, Btn.ForwardButton):
                 return self._video_mouse(E.MouseButtonPress, ev)  # fast repeat presses count as presses
@@ -2887,7 +3566,8 @@ class MainWindow(QMainWindow):
                        "frame_next", "ab_a", "ab_b", "ab_clear", "sub_toggle", "sub_next", "audio_next",
                        "screenshot", "zoom_in", "zoom_out", "view_reset", "pan_left", "pan_right", "pan_up",
                        "pan_down", "speed_up", "speed_down", "speed_reset"}
-        if cid in loaded_only and not e.path:
+        pc_ok = {"play_pause", "next_file", "prev_file", "volume_up", "volume_down"}  # work on the playing app
+        if cid in loaded_only and not e.path and not (cid in pc_ok and getattr(self, "pc_audio", None)):
             return
         actions = {
             "none": lambda: None,
@@ -2963,6 +3643,8 @@ class MainWindow(QMainWindow):
         self._layout()
 
     def closeEvent(self, e):
+        if getattr(self, "pc_audio", None):
+            self.pc_audio.stop()
         if getattr(self, "dlna", None):
             self.dlna.stop()
         if getattr(self, "casting", None):
@@ -2974,8 +3656,15 @@ class MainWindow(QMainWindow):
         if not self.isFullScreen():
             self.settings.setValue("geometry", self.saveGeometry())
         self.video.shutdown()
+        if self.visualizer:
+            self.visualizer.shutdown()
         self.engine.shutdown()
         super().closeEvent(e)
+
+
+class _PcRelay(QObject):
+    """Carries the media-session answer from the worker thread back to the GUI thread."""
+    done = Signal(object)
 
 
 class _SubsBridge(QObject):

@@ -15,6 +15,10 @@ OUT = ROOT.parent / "Release"
 # PC; anyone else sets IW_LIBMPV and IW_FFMPEG_DIR (see README, "Building it yourself").
 LIBMPV = Path(os.environ.get("IW_LIBMPV", r"E:\MPV\libmpv-2.dll"))
 FFMPEG_DIR = Path(os.environ.get("IW_FFMPEG_DIR", r"E:\_Misc\FFMpeg8.1.2EssentialsBuild"))
+# MIDI playback: a FluidSynth Windows build (bin\fluidsynth.exe + its DLLs) and the FluidR3 GM SoundFont.
+FLUID_BIN = Path(os.environ.get("IW_FLUIDSYNTH_BIN", r"E:\_Misc\FluidSynth\2.6.2\fluidsynth-v2.6.2-win10-x64-cpp11\bin"))
+FLUID_SF2 = Path(os.environ.get("IW_SOUNDFONT", r"E:\_Misc\FluidSynth\soundfonts\usr\share\sounds\sf2\FluidR3_GM.sf2"))
+FLUID_SF2_LICENSE = FLUID_SF2.parents[2] / "doc" / "fluid-soundfont-gm" / "copyright"
 VERSION = sys.argv[1] if len(sys.argv) > 1 else __import__("re").search(
     r'__version__ = "(.+?)"', (ROOT / "ironwill" / "__init__.py").read_text()).group(1)
 
@@ -24,6 +28,9 @@ THIRD_PARTY = """Iron Will Media Player bundles these programs, each under its o
 - FFmpeg (ffmpeg\\ffmpeg.exe, ffmpeg\\ffprobe.exe): GPL-3.0, "essentials" build. https://ffmpeg.org
   (see ffmpeg\\LICENSE). Used only by Find Duplicates.
 - Poiret One font by Denis Masharov (start screen): SIL Open Font License 1.1. Licence text: _internal\\ironwill\\assets\\fonts\\PoiretOne-OFL.txt
+- FluidSynth 2.6.2 (fluidsynth\\fluidsynth.exe and its DLLs, run as a separate program): LGPL-2.1-or-later.
+  https://www.fluidsynth.org  Source: https://github.com/FluidSynth/fluidsynth  Used to play MIDI files.
+- FluidR3 GM SoundFont by Frank Wen (fluidsynth\\FluidR3_GM.sf2): MIT. Licence text: fluidsynth\\FluidR3_GM-LICENSE.txt
 - Qt for Python (PySide6): LGPL-3.0. https://www.qt.io/qt-for-python
 - Python: PSF License. https://python.org
 - NumPy: BSD-3-Clause. pywin32: PSF License.
@@ -51,7 +58,9 @@ VERSION_INFO = """VSVersionInfo(
 
 def main():
     for need, what in ((LIBMPV, "libmpv-2.dll (set IW_LIBMPV)"), (FFMPEG_DIR / "bin" / "ffmpeg.exe",
-                                                                  "FFmpeg (set IW_FFMPEG_DIR)")):
+                                                                  "FFmpeg (set IW_FFMPEG_DIR)"),
+                      (FLUID_BIN / "fluidsynth.exe", "FluidSynth (set IW_FLUIDSYNTH_BIN)"),
+                      (FLUID_SF2, "FluidR3_GM.sf2 (set IW_SOUNDFONT)")):
         if not need.exists():
             sys.exit(f"Missing {what}: {need}")
     dist, work = OUT / "dist", OUT / "build"
@@ -68,6 +77,13 @@ def main():
         shutil.copy2(FFMPEG_DIR / "bin" / name, app / "ffmpeg" / name)
     if (FFMPEG_DIR / "LICENSE").exists():
         shutil.copy2(FFMPEG_DIR / "LICENSE", app / "ffmpeg" / "LICENSE")
+    (app / "fluidsynth").mkdir(exist_ok=True)
+    for f in FLUID_BIN.iterdir():
+        if f.suffix.lower() in (".exe", ".dll"):
+            shutil.copy2(f, app / "fluidsynth" / f.name)
+    shutil.copy2(FLUID_SF2, app / "fluidsynth" / "FluidR3_GM.sf2")
+    if FLUID_SF2_LICENSE.exists():
+        shutil.copy2(FLUID_SF2_LICENSE, app / "fluidsynth" / "FluidR3_GM-LICENSE.txt")
     shutil.copy2(ROOT / "LICENSE", app / "LICENSE.txt")
     if (ROOT / "opensubs.key").exists():
         shutil.copy2(ROOT / "opensubs.key", app / "opensubs.key")

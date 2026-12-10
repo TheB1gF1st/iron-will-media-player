@@ -193,3 +193,8 @@ opensubs.key
 
 # ...except the release build recipe, which belongs in the repo
 !tools/iron_will.spec
+fluidsynth/
+
+# Claude/editor backups
+*.bak-*
+*.bak

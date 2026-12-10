@@ -25,6 +25,18 @@ OLD_APP_KEYS = [r"Software\Classes\Applications\IronWill.pyw", r"Software\Classe
 HKCU = winreg.HKEY_CURRENT_USER
 
 
+def store_build():
+    """True when running as the Microsoft Store (MSIX) package: Windows gives the process a package identity.
+    Store apps declare their file types in the package manifest and must not write them to the registry."""
+    if (APP_DIR / "STORE_BUILD").exists():
+        return True
+    try:
+        n = ctypes.c_uint32(0)
+        return ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(n), None) != 15700  # 15700 = no package
+    except Exception:
+        return False
+
+
 def program():
     """The .exe Windows should start: the release build itself, or the launcher next to the scripts."""
     return Path(sys.executable) if FROZEN else APP_DIR / "IronWill.exe"

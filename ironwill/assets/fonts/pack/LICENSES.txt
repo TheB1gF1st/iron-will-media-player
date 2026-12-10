@@ -1,0 +1,3 @@
+Iron Will Font Pack
+willshand.ttf: (c) Will (owner), bundled with permission.
+All others (Splash, Caveat, Caveat Brush, Molle, Sedgwick Ave, Sedgwick Ave Display): Google Fonts, SIL Open Font License 1.1 (https://openfontlicense.org).

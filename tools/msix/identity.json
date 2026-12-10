@@ -1,0 +1,15 @@
+{
+  "_comment": "From Partner Center > Product identity (read 2026-11-26). Lite = free 1.x listing (Store ID 9MX1F8WNTLCR); full = paid 2.0 listing (Store ID 9NRVTTZ6QXHM).",
+  "lite": {
+    "IdentityName": "IronWillFitness.IronWillMediaPlayerLite",
+    "Publisher": "CN=8B10030F-4087-4481-9DB0-02C4C4193A88",
+    "PublisherDisplayName": "Iron Will Fitness",
+    "DisplayName": "Iron Will Media Player Lite"
+  },
+  "full": {
+    "IdentityName": "IronWillFitness.IronWillMediaPlayer",
+    "Publisher": "CN=8B10030F-4087-4481-9DB0-02C4C4193A88",
+    "PublisherDisplayName": "Iron Will Fitness",
+    "DisplayName": "Iron Will Media Player"
+  }
+}

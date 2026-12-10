@@ -26,6 +26,17 @@ def give_native_code_a_valid_stdout_stderr():
     import os
     import ctypes
     import msvcrt
+    def system_dll(name):
+        """Load a Windows system DLL by the copy already in this process, else from System32. A packaged
+        (PyInstaller) build would otherwise look for "ucrtbase" inside its own _internal folder and fail
+        (Codex Store QA S1, 2026-11-26), silently skipping the UCRT stdio repair below."""
+        k = ctypes.windll.kernel32
+        k.GetModuleHandleW.restype = ctypes.c_void_p
+        h = k.GetModuleHandleW(name + ".dll")
+        if h:
+            return ctypes.CDLL(name + ".dll", handle=h)
+        return ctypes.CDLL(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name + ".dll"))
+
     notes = []
     # What the process really has, for the QA log: console window, the UCRT's stdio fds (-2 = "no console"),
     # and the Win32 standard handles. Python's sys.stdout alone can't tell (a launcher may pass its own pipes).
@@ -34,7 +45,7 @@ def give_native_code_a_valid_stdout_stderr():
         k32 = ctypes.windll.kernel32
         k32.GetConsoleWindow.restype = ctypes.c_void_p
         k32.GetStdHandle.restype = ctypes.c_void_p
-        ucrt = ctypes.CDLL("ucrtbase")
+        ucrt = system_dll("ucrtbase")
         ucrt.__acrt_iob_func.restype, ucrt.__acrt_iob_func.argtypes = ctypes.c_void_p, [ctypes.c_uint]
         ucrt._fileno.argtypes = [ctypes.c_void_p]
         fds = [ucrt._fileno(ucrt.__acrt_iob_func(i)) for i in (0, 1, 2)]
@@ -57,7 +68,7 @@ def give_native_code_a_valid_stdout_stderr():
         notes.append("fix running" + (" (forced by IW_FORCE_STDIO_FIX)" if not needed else ""))
         # 1. stdio streams in the Universal CRT (what libmpv and Python use), and in old msvcrt.dll if it's loaded
         try:
-            ucrt = ctypes.CDLL("ucrtbase")
+            ucrt = system_dll("ucrtbase")
             ucrt.__acrt_iob_func.restype, ucrt.__acrt_iob_func.argtypes = ctypes.c_void_p, [ctypes.c_uint]
             ucrt.freopen.restype = ctypes.c_void_p
             ucrt.freopen.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p]
@@ -70,7 +81,7 @@ def give_native_code_a_valid_stdout_stderr():
             k32 = ctypes.windll.kernel32
             k32.GetModuleHandleW.restype = ctypes.c_void_p
             if k32.GetModuleHandleW("msvcrt.dll"):  # only touch it if something actually uses it
-                old = ctypes.CDLL("msvcrt")
+                old = system_dll("msvcrt")
                 old.__iob_func.restype = ctypes.c_void_p
                 old.freopen.restype = ctypes.c_void_p
                 old.freopen.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p]
@@ -171,6 +182,9 @@ def main():
     if single and hand_off_to_running_player(start_file):
         return
     app.setApplicationName("Iron Will Media Player")
+    from PySide6.QtGui import QFontDatabase  # Iron Will Font Pack: available to every font list in the app
+    for _f in sorted((Path(__file__).resolve().parent / "ironwill" / "assets" / "fonts" / "pack").glob("*.ttf")):
+        QFontDatabase.addApplicationFont(str(_f))
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "ironwill" / "assets" / "iron-will.ico")))
     locale.setlocale(locale.LC_NUMERIC, "C")  # libmpv needs C number formatting
 

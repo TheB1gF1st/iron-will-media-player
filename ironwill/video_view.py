@@ -29,10 +29,25 @@ class MpvVideoWidget(QOpenGLWidget):
 
     def initializeGL(self):
         self.context().aboutToBeDestroyed.connect(self._free)
+        self._bind_engine()
+        self.ready.emit()
+
+    def _bind_engine(self):
         self.ctx = mpv.MpvRenderContext(
             self.engine.mpv, "opengl", opengl_init_params={"get_proc_address": self._get_proc})
         self.ctx.update_cb = self.frame_ready.emit
-        self.ready.emit()
+
+    def set_engine(self, engine):
+        """Use the same canvas for a video file or the silent visualizer player."""
+        if engine is self.engine:
+            return
+        self._free()
+        self.engine = engine
+        if self.context():
+            self.makeCurrent()
+            self._bind_engine()
+            self.doneCurrent()
+        self.update()
 
     def paintGL(self):
         ratio = self.devicePixelRatioF()

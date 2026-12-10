@@ -235,7 +235,9 @@ def sections(win):
         ] + [SEP, Item("Custom Bands…", lambda: win.open_options("soundproc"))]),
         Item("Visualizer", children=[
             Item(label, lambda k=key: (win.set_prefs({"visualizer": k}), win._apply_visualizer()),
-                 checked=cfg["visualizer"] == key) for key, (label, _g) in VISUALIZERS.items()]),
+                 checked=cfg["visualizer"] == key) for key, (label, _g) in VISUALIZERS.items()]
+            + [SEP, Item("Visualize My PC's Audio (Spotify etc.)", win.toggle_pc_audio,
+                         checked=bool(getattr(win, "pc_audio", None)))]),
     ]
     subs_on = bool(_get(m, "sid", False))
     subtitles = [
@@ -249,7 +251,7 @@ def sections(win):
         Item("Advanced", enabled=loaded, children=[
             Item(f"Delay +{cfg['sub_delay_step']} ms", lambda: win.nudge_delay("sub-delay", cfg["sub_delay_step"] / 1000, "Subtitle delay"), keys("sub_delay_up")),
             Item(f"Delay -{cfg['sub_delay_step']} ms", lambda: win.nudge_delay("sub-delay", -cfg["sub_delay_step"] / 1000, "Subtitle delay"), keys("sub_delay_down")),
-            Item("Reset Delay", lambda: _set(m, "sub-delay", 0)),
+            Item("Reset Delay", lambda: win.set_sub_delay(0)),
             SEP,
             Item("Bigger", lambda: win.nudge_delay("sub-scale", 0.1, "Subtitle size", "{:.1f}x", 0.3, 4)),
             Item("Smaller", lambda: win.nudge_delay("sub-scale", -0.1, "Subtitle size", "{:.1f}x", 0.3, 4)),

@@ -517,8 +517,15 @@ class OptionsDialog(QDialog):
         def do_remove():
             associate.remove()
             status.setText("Iron Will's file types were removed from Windows.")
-        for text, fn in (("Register with Windows", do_register), ("Open Default Apps", associate.open_default_apps),
-                         ("Remove registration", do_remove)):
+        buttons = (("Register with Windows", do_register), ("Open Default Apps", associate.open_default_apps),
+                   ("Remove registration", do_remove))
+        if associate.store_build():   # Store version: Windows already knows our file types from the package
+            for cb in checks.values():
+                cb.setEnabled(False)
+            status.setText("This Microsoft Store version is already set up for these file types. "
+                           "Pick Iron Will for each type in Default Apps.")
+            buttons = (("Open Default Apps", associate.open_default_apps),)
+        for text, fn in buttons:
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)

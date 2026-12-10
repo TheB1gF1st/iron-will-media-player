@@ -128,6 +128,7 @@ class FinderWindow(QDialog):
 
         actions = QHBoxLayout()
         for text, fn, tip in (
+                ("Reopen last results", self._load_results, "Load the groups from the last finished scan (no rescan)"),
                 ("Compare side by side", self._compare, "Play two copies together, synced (select a group or two files)"),
                 ("Check extra copies", self._check_extras, "Tick every copy except the suggested keeper (★)"),
                 ("Uncheck all", self._uncheck_all, ""),
@@ -212,9 +213,82 @@ class FinderWindow(QDialog):
         self.stop_btn.setEnabled(False)
         self.bar.setRange(0, 1)
         self.bar.setValue(1)
+        from . import results
+        for g in groups:                       # content signatures captured at scan time (QA R4)
+            for m in g.members:
+                results.stamp(m)
         self.groups = groups
         self.status.setText(summary)
+        self._scanned_at = datetime.datetime.now().timestamp()
+        self._scan_gen = getattr(self, "_scan_gen", 0) + 1   # compare windows from an older scan can't act
         self._fill()
+        self._save_results(summary)
+
+    # Saved results (2026-11-21, Will): closing the window must never cost a rescan ----------------------------
+    def _results_file(self):
+        from .store import DB
+        return Path(DB).with_name("last-dupe-results.json")
+
+    def _save_results(self, summary=None):
+        from . import results
+        if summary is None:
+            summary = getattr(self, "_summary", "")
+        self._summary = summary
+        try:
+            results.save(self._results_file(), self.groups, summary, getattr(self, "_scanned_at", None))
+        except Exception as e:
+            self.status.setText(f"{self.status.text()}  (couldn't save results: {e})")
+
+    @staticmethod
+    def _repick(g):
+        """Re-choose the suggested keeper with the current rules and re-measure every copy's offset against it.
+        Runs even when the best copy is already first (index 0), e.g. after the old keeper was recycled (QA R2)."""
+        from . import match
+        if not g.members:
+            return
+        fps = {i: m.fp for i, m in enumerate(g.members)}
+        best = match.best_copy(fps, list(fps))
+        k = g.members[best if best is not None else 0]
+        base = k.offset
+        for m in g.members:
+            m.offset -= base
+            if m is not k and m.kind == "keep":
+                m.kind = "same"
+        k.offset, k.kind = 0.0, "keep"
+        g.members = [k] + [m for m in g.members if m is not k]
+
+    def _load_results(self):
+        from . import results
+        f = self._results_file()
+        try:
+            if f.exists():
+                groups, summary, scanned_at = results.load(f)
+            else:
+                old = f.with_suffix(".pickle").exists()
+                self.status.setText("Saved results from the older version can't be reopened safely. Run one new "
+                                    "scan and they're kept from then on." if old else
+                                    "No saved results yet. Run a scan once and they're kept from then on.")
+                return
+        except Exception as e:
+            self.status.setText(f"Couldn't read saved results ({e}). Run a new scan.")
+            return
+        # A copy that was recycled, replaced or edited since the scan is not the file that was matched: drop it.
+        changed = 0
+        for g in groups:
+            keep = [m for m in g.members if results.unchanged(m.fp, getattr(m, "sig", ""))]
+            changed += sum(1 for m in g.members if Path(m.fp.path).exists() and m not in keep)
+            g.members = keep
+        self.groups = [g for g in groups if len(g.members) > 1]
+        for g in self.groups:
+            self._repick(g)
+        self._summary, self._scanned_at = summary, scanned_at
+        self._scan_gen = getattr(self, "_scan_gen", 0) + 1
+        self._fill()
+        self._save_results()
+        when = (datetime.datetime.fromtimestamp(scanned_at).strftime("%Y-%m-%d %H:%M") if scanned_at
+                else "an earlier scan")
+        note = f" {changed} file(s) changed since the scan were left out; rescan to include them." if changed else ""
+        self.status.setText(f"Reopened results from {when}: {len(self.groups)} groups still have duplicates.{note}")
 
     # Results ----------------------------------------------------------------------------------------------------
     def _fill(self):
@@ -308,9 +382,65 @@ class FinderWindow(QDialog):
         g = self.groups[gi]
         if len(picks) < 2:
             picks = [0, picks[0] if picks and picks[0] != 0 else 1]
-        left, right = g.members[picks[0]], g.members[picks[1]]
+        self._compare_at(gi, picks[0], picks[1])
+
+    # ---- compare-window decisions (2026-11-21, Will): keep left / keep right / keep both / next group ----
+    def _compare_at(self, gi, li, ri, geometry=None):
         from .compare import CompareWindow
-        CompareWindow(self, left, right).show()
+        g = self.groups[gi]
+        w = CompareWindow(self, g.members[li], g.members[ri], nav=(gi, li, ri))
+        w.nav_paths = (g.members[li].fp.path, g.members[ri].fp.path)
+        w.nav_gen = getattr(self, "_scan_gen", 0)
+        if geometry is not None:
+            w.setGeometry(geometry)
+        w.show()
+
+    def _set_check(self, gi, mi, checked):
+        head = self.tree.topLevelItem(gi)
+        if head is not None and mi < head.childCount():
+            head.child(mi).setCheckState(0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+
+    def compare_decide(self, win, choice):
+        """choice: 'left' (keep left, tick right), 'right' (keep right, tick left), 'both', 'group' (skip group).
+        Only ticks boxes; nothing is deleted until 'Move checked to Recycle Bin'."""
+        gi, li, ri = win.nav
+        # Indices can go stale (groups recycled or hidden while this window was open): find the files again by path.
+        if getattr(win, "nav_gen", None) not in (None, getattr(self, "_scan_gen", 0)):
+            win.close()
+            self.status.setText("That comparison is from an older scan, so nothing was changed.")
+            return
+        paths = getattr(win, "nav_paths", None)
+        if paths:
+            found = None
+            for g2, grp in enumerate(self.groups):
+                where = {m.fp.path: i for i, m in enumerate(grp.members)}
+                if paths[0] in where and paths[1] in where:
+                    found = (g2, where[paths[0]], where[paths[1]]); break
+            if found is None:
+                win.close()
+                self.status.setText("Those two files aren't in the results any more, so nothing was changed.")
+                return
+            gi, li, ri = found
+        keeper = li
+        if choice == "left":
+            self._set_check(gi, ri, True); self._set_check(gi, li, False)
+        elif choice == "right":
+            self._set_check(gi, li, True); self._set_check(gi, ri, False); keeper = ri
+        elif choice == "both":                                  # keep both: neither may stay ticked
+            self._set_check(gi, li, False); self._set_check(gi, ri, False)
+        geo = win.geometry()
+        win.close()
+        n = len(self.groups[gi].members)
+        nxt = max(li, ri) + 1
+        if choice != "group" and nxt < n:                       # winner stays on the left, next copy comes in
+            return self._compare_at(gi, keeper, nxt, geo)
+        if gi + 1 < len(self.groups):
+            item = self.tree.topLevelItem(gi + 1)
+            if item is not None:
+                self.tree.setCurrentItem(item)
+                self.tree.scrollToItem(item)
+            return self._compare_at(gi + 1, 0, 1, geo)
+        self.status.setText("That was the last group. Check the ticks, then 'Move checked to Recycle Bin'.")
 
     def _not_dupes(self):
         gi, _ = self._selected_group()
@@ -323,6 +453,7 @@ class FinderWindow(QDialog):
                 store.mark_not_dupes(members[x].fp.path, members[y].fp.path)
         self.groups.pop(gi)
         self._fill()
+        self._save_results()
         self.status.setText("Marked as not duplicates. They won't be shown again.")
 
     def _open_folder(self):
@@ -352,10 +483,19 @@ class FinderWindow(QDialog):
         box.setStyleSheet(themed(EXTRA))
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
-        paths = [self.groups[gi].members[mi].fp.path for gi, mi, _ in checked]
+        from . import results
         playing = (self.win.engine.path or "").lower()
-        if playing in [p.lower() for p in paths]:
+        if playing in [self.groups[gi].members[mi].fp.path.lower() for gi, mi, _ in checked]:
             self.win.stop()  # Windows can't recycle a file that's open in the player
+        # Verify AFTER playback stopped and immediately before recycling (QA R3): same size, same modified time
+        # and the same content signature as when it was matched.
+        changed = [self.groups[gi].members[mi].fp.path for gi, mi, _ in checked
+                   if not results.unchanged(self.groups[gi].members[mi].fp, getattr(self.groups[gi].members[mi], "sig", ""))]
+        checked = [c for c in checked if self.groups[c[0]].members[c[1]].fp.path not in changed]
+        paths = [self.groups[gi].members[mi].fp.path for gi, mi, _ in checked]
+        if not paths:
+            self.status.setText("Nothing moved: the checked file(s) changed since the scan. Rescan to check them again.")
+            return
         ok = recycle(paths)
         store = Store()
         gone = [p for p in paths if not Path(p).exists()]
@@ -365,9 +505,13 @@ class FinderWindow(QDialog):
             if not Path(self.groups[gi].members[mi].fp.path).exists():
                 self.groups[gi].members.pop(mi)
         self.groups = [g for g in self.groups if len(g.members) > 1]
+        for g in self.groups:
+            self._repick(g)                                     # the old keeper may be gone: choose again
         self._fill()
+        self._save_results()
+        skipped = f" Skipped {len(changed)} file(s) that changed since the scan." if changed else ""
         self.status.setText(f"Moved {len(gone)} file(s) to the Recycle Bin." +
-                            ("" if ok and len(gone) == len(paths) else " Some couldn't be moved (in use or missing)."))
+                            ("" if ok and len(gone) == len(paths) else " Some couldn't be moved (in use or missing).") + skipped)
 
     def closeEvent(self, e):
         self.scanner.stop()

@@ -83,6 +83,7 @@ class IconButton(QAbstractButton):
         # Every click flashes the icon red for a moment, so you can see the press registered.
         self.flashing = False
         self.pressed.connect(self._flash)
+        self.active = False  # toggle buttons (shuffle / repeat) draw red while on
 
     def _flash(self):
         self.flashing = True
@@ -121,7 +122,7 @@ class IconButton(QAbstractButton):
         elif self.underMouse():
             p.fillRect(self.rect(), self.hover)
         color = QColor(255, 255, 255, 255 if self.isEnabled() else 90)
-        if self.flashing:
+        if self.flashing or getattr(self, "active", False):
             color = QColor(ACCENT)
         if getattr(self, "skip", None):
             seconds, back = self.skip

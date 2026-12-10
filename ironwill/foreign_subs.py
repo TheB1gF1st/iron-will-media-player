@@ -71,7 +71,10 @@ def movie_hash(path):
 
 def guess_title(path):
     """'Game.of.Thrones.S01E03.1080p...' -> ('game of thrones', 1, 3); 'Black Adam (2022)' -> ('black adam', None, None)"""
-    name = Path(path).stem
+    name = re.sub(r"\[[^\]]*\]|\((?!(19|20)\d{2}\))[^)]*\)", " ", Path(path).stem)  # drop [SubsPlease], (1080p), [ABCD1234]
+    a = re.match(r"(.+?)\s+-\s+(\d{1,4})(?:v\d)?\s*$", name.strip())  # anime style "Show Name - 04"
+    if a and not re.search(r"[sS]\d{1,2}[ ._-]*[eE]\d", name):
+        return re.sub(r"[._\-\s]+", " ", a.group(1)).strip().lower(), 1, int(a.group(2))
     m = re.search(r"[sS](\d{1,2})[ ._-]*[eE](\d{1,3})|(\d{1,2})x(\d{2})", name)
     season = episode = None
     if m:
@@ -80,6 +83,7 @@ def guess_title(path):
     name = re.split(r"[\(\[]?(19|20)\d{2}[\)\]]?|1080p|720p|2160p|4k|bluray|web", name, flags=re.I)[0]
     title = re.sub(r"[._\-\s]+", " ", name).strip().lower()
     title = re.sub(r"^\d{1,3} ", "", title)  # "06 X-Men_ Apocalypse": a collection's numbering, not the title
+    title = re.sub(r"(\s+tv)?(\s+\d{4,})+$", "", title)  # "Show.tv.29202.S1E3": a site's ID numbers, not the title
     if not title and season:  # "S01E03.mkv" inside a "Game of Thrones/Season 1" folder
         parent = Path(path).parent
         title = (parent.parent.name if re.match(r"(?i)season|s\d", parent.name) else parent.name).lower()
@@ -133,7 +137,18 @@ def same_title(a, title, season=None):
     return words <= _core(fd.get("movie_name") or a.get("release") or "")
 
 
-def find_online(video, lang="en", api_key="", username="", password="", full=False):
+def find_online(video, lang="en", api_key="", username="", password="", full=False, fallback=True):
+    """Foreign-parts search first; if none exist (e.g. a show made entirely in Japanese), fall back to full
+    subtitles automatically (Will 2026-11-16: Dragon Ball Super eps 3-4 were on OpenSubtitles but not found)."""
+    try:
+        return _find_online(video, lang, api_key, username, password, full)
+    except SubsError:
+        if full or not fallback:
+            raise
+        return _find_online(video, lang, api_key, username, password, True)
+
+
+def _find_online(video, lang="en", api_key="", username="", password="", full=False):
     """Download a foreign-parts-only subtitle for this video (full=True: complete subtitles instead). Returns
     (path, downloads_left_today) or raises SubsError. Searching is free; only the download counts against the
     daily limit."""
@@ -310,6 +325,19 @@ def _ts(t):
     return f"{h:02d}:{m:02d}:{int(s):02d},{int(s % 1 * 1000):03d}"
 
 
+# Show word lists (Will 2026-11-16): made-up terms Whisper drops or garbles. Matched on the guessed title.
+SHOW_WORDS = {
+    "dragon ball": "Hakaishin (God of Destruction), Beerus, Whis, Saiyan, Super Saiyan God, Kaioshin, Supreme Kai, "
+                   "Goku, Vegeta, Gohan, Piccolo, Frieza, Bulma, Krillin, Trunks, Goten, Shenron, Kamehameha, Ki, "
+                   "Namekian, Majin Buu, Grand Zeno, Angel, Universe 7",
+}
+
+
+def show_words(video):
+    title = guess_title(video)[0]
+    return next((w for k, w in SHOW_WORDS.items() if k in title), None)
+
+
 def scan_audio(video, lang="en", progress=None, cancelled=lambda: False, kinds=("forced",), quality="good"):
     """Write subtitles from the audio. kinds: "forced" = only the speech that isn't in `lang`, translated;
     "full" = all the dialogue (the foreign parts translated). quality picks the speech model (QUALITY).
@@ -318,6 +346,7 @@ def scan_audio(video, lang="en", progress=None, cancelled=lambda: False, kinds=(
     Two passes: the small model labels each stretch of speech with its language (fast), then whole scenes are
     translated at once with the chosen model. A whole scene keeps the context ("by pig farmers... and tailors"),
     which short pieces lose."""
+    words = show_words(video)
     import numpy as np
     from faster_whisper import WhisperModel
     from faster_whisper.vad import VadOptions, get_speech_timestamps
@@ -384,10 +413,10 @@ def scan_audio(video, lang="en", progress=None, cancelled=lambda: False, kinds=(
         clip = audio[max(0, a - sr // 2):b + sr // 2]
         offset = max(0, a - sr // 2) / sr
         if label is None:
-            segs, _ = writer.transcribe(clip, language=lang, beam_size=5, vad_filter=True)
+            segs, _ = writer.transcribe(clip, language=lang, beam_size=5, vad_filter=True, initial_prompt=words)
         else:  # Whisper translates into English only; other preferred languages get the speech as spoken
             segs, _ = writer.transcribe(clip, task="translate" if lang == "en" else "transcribe", language=label,
-                                        beam_size=5, vad_filter=True)
+                                        beam_size=5, vad_filter=True, initial_prompt=words)
         lines = [(offset + g.start, offset + g.end, g.text.strip()) for g in segs if g.text.strip()]
         full += lines
         if label is not None:

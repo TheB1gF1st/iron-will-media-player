@@ -1,11 +1,12 @@
 """PlayerEngine: the model/view-model layer. Owns the mpv instance and turns its property changes into
 Qt signals, so the UI never talks to mpv directly and never touches it from mpv's own threads."""
 import os
+import subprocess
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from . import mpv_loader
+from . import midi, mpv_loader
 
 mpv = mpv_loader.load()
 
@@ -29,6 +30,7 @@ class PlayerEngine(QObject):
         super().__init__(parent)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.path = ""
+        self.source = ""  # actual playable file (a rendered WAV for MIDI)
         self.mpv = mpv.MPV(
             vo="libmpv",
             hwdec="auto-safe",
@@ -39,6 +41,7 @@ class PlayerEngine(QObject):
             ytdl=False,
             resume_playback=False,  # Iron Will asks before resuming (see resume.py)
             volume_max=150,
+            sub_fonts_dir=str(Path(__file__).resolve().parent / "assets" / "fonts" / "pack"),  # Iron Will Font Pack for subtitles
         )
         observers = {
             "time-pos": lambda v: self.position_changed.emit(float(v or 0)),
@@ -79,10 +82,18 @@ class PlayerEngine(QObject):
         self.mpv.pause = paused
         for marker in ("ab-loop-a", "ab-loop-b"):  # A-B loops belong to one file, not the next
             self.mpv[marker] = "no"
+        source, options = self.path, {}
+        if midi.is_midi(self.path):  # mpv can't synthesize MIDI: play a FluidSynth render under the file's own name
+            try:
+                source = str(midi.render(self.path, DATA_DIR))
+            except (OSError, subprocess.SubprocessError, midi.MidiError):
+                self.load_failed.emit(self.path)
+                return
+            options["force-media-title"] = Path(self.path).name
         if start:
-            self.mpv.loadfile(self.path, start=f"{start:.2f}")
-        else:
-            self.mpv.loadfile(self.path)
+            options["start"] = f"{start:.2f}"
+        self.source = source
+        self.mpv.loadfile(source, **options)
 
     def toggle_pause(self):
         if self.path:
@@ -137,6 +148,59 @@ class PlayerEngine(QObject):
         self.mpv["screenshot-directory"] = str(folder)
         self.mpv.command("screenshot", "subtitles" if with_subs else "video")
         return folder
+
+    def shutdown(self):
+        self.mpv.terminate()
+
+
+class VisualizerPlayer:
+    """Silent picture-only mpv, independent of the audio player's filter pipeline."""
+
+    def __init__(self):
+        self.mpv = mpv.MPV(vo="libmpv", ao="null", mute="yes", osc=False,
+                           input_default_bindings=False, input_vo_keyboard=False,
+                           ytdl=False, keep_open="yes")
+        self.path = ""  # MpvVideoWidget uses this to decide whether to draw
+        self.graph = ""
+        self._pending = []
+
+    def show(self, source, graph, position, paused, speed, load_options=None):
+        if graph != self.graph:
+            # Swapping lavfi-complex on a playing file stalls mpv after a few switches (heavy graphs leave the
+            # picture frozen). This instance is silent, so instead: stop, set the graph with no file loaded
+            # (instant), and reload at the audio player's position. Costs a blink, never a hang.
+            if self.path:
+                self.mpv.command("stop")
+                self.path = ""
+            self.mpv["lavfi-complex"] = graph
+            self.graph = graph
+        if source != self.path:
+            self.mpv.speed = speed
+            self.mpv.pause = paused
+            self.path = source
+            options = {"start": f"{position:.2f}"} if position > 0.1 else {}
+            options.update(load_options or {})   # PC-audio mode: raw stream settings
+            self.mpv.loadfile(source, **options)
+
+    def check_errors(self):
+        pending, self._pending = self._pending, []
+        first_error = None
+        for future in pending:
+            if future.done():
+                try:
+                    future.result()
+                except Exception as exc:
+                    first_error = first_error or exc
+            else:
+                self._pending.append(future)
+        if first_error:
+            raise first_error
+
+    def stop(self):
+        if self.path:
+            self.mpv.command("stop")
+            self.path = ""
+        self.graph = ""
 
     def shutdown(self):
         self.mpv.terminate()

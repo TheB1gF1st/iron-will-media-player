@@ -4,8 +4,8 @@ lines up frame for frame."""
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QRadioButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QRadioButton, QSlider,
+                               QVBoxLayout, QWidget)
 
 from ..engine import PlayerEngine
 from ..ui.options import STYLE
@@ -21,18 +21,24 @@ def _info(fp):
 
 
 class Side(QWidget):
-    def __init__(self, member, label):
+    def __init__(self, member, label, keeper=False):
         super().__init__()
         self.member = member
         self.engine = PlayerEngine(self)
         self.video = MpvVideoWidget(self.engine, self)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        title = QLabel(f"{label}  {Path(member.fp.path).name}")
-        title.setStyleSheet("color: white; font-size: 14px; font-weight: 600;")
+        # The app's suggested copy to keep gets a green title
+        title = QLabel(f"{label}  {Path(member.fp.path).name}" + ("   ★ app's pick" if keeper else ""))
+        title.setStyleSheet(f"color: {'#3DDC84' if keeper else 'white'}; font-size: 14px; font-weight: 600;")
         title.setToolTip(member.fp.path)
         info = QLabel(_info(member.fp))
         info.setObjectName("note")
+        if label == "L":  # left side's name + stats hug the middle, next to the right side's, for easy comparing
+            for w in (title, info):
+                w.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        for w in (title, info):
+            w.setIndent(14)  # a small gap off the middle, so the two names and stat lines don't run together
         lay.addWidget(title)
         lay.addWidget(info)
         lay.addWidget(self.video, 1)
@@ -44,8 +50,11 @@ class Side(QWidget):
 
 
 class CompareWindow(QDialog):
-    def __init__(self, parent, left, right):
+    volume = 40  # shared across compare windows so it stays where Will last put it
+
+    def __init__(self, parent, left, right, nav=None):
         super().__init__(None)  # free-standing: can be minimized or sent behind other windows
+        self.finder, self.nav = parent, nav
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowMinimizeButtonHint |
                             Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowCloseButtonHint)
         if parent is not None:
@@ -57,7 +66,11 @@ class CompareWindow(QDialog):
         self.resize(1500, 720)
         # Right's timeline = left's timeline + offset (both are measured against the group's keeper).
         self.auto_offset = right.offset - left.offset
-        self.a, self.b = Side(left, "L"), Side(right, "R")
+        try:  # groups list the suggested keeper first
+            pick = self.finder.groups[nav[0]].members[0] if nav is not None else None
+        except Exception:
+            pick = None
+        self.a, self.b = Side(left, "L", left is pick), Side(right, "R", right is pick)
         root = QVBoxLayout(self)
         players = QHBoxLayout()
         players.addWidget(self.a, 1)
@@ -102,9 +115,37 @@ class CompareWindow(QDialog):
         for r in (self.snd_l, self.snd_r):
             r.toggled.connect(self._audio)
             bar.addWidget(r)
+        bar.addSpacing(16)
+        bar.addWidget(QLabel("Volume"))
+        self.vol = QSlider(Qt.Orientation.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(CompareWindow.volume)
+        self.vol.setFixedWidth(140)
+        self.vol.setToolTip("Volume for both players (remembered for the next compare)")
+        self.vol.valueChanged.connect(self._set_volume)
+        bar.addWidget(self.vol)
         root.addLayout(bar)
+
+        if self.nav is not None and hasattr(self.finder, "compare_decide"):
+            dec = QHBoxLayout()
+            gi, li, ri = self.nav
+            n = len(self.finder.groups[gi].members)
+            dec.addWidget(QLabel(f"Group {gi + 1} of {len(self.finder.groups)}  ·  copy {max(li, ri) + 1} of {n}"))
+            dec.addStretch(1)
+            for text, choice, tip in (("◀  Keep left", "left", "Tick the right copy for the Recycle Bin, go to the next pair"),
+                                      ("Keep right  ▶", "right", "Tick the left copy for the Recycle Bin, go to the next pair"),
+                                      ("Keep both", "both", "Tick nothing, go to the next pair"),
+                                      ("Next group  ⏭", "group", "Skip the rest of this group")):
+                b = QPushButton(text)
+                b.setToolTip(tip)
+                if choice in ("left", "right"):
+                    b.setObjectName("primary")
+                b.clicked.connect(lambda _c=False, ch=choice: self.finder.compare_decide(self, ch))
+                dec.addWidget(b)
+            root.addLayout(dec)
         note = QLabel("Both play together. Seek with the bar or the buttons; if the pictures drift apart, nudge the "
-                      "offset (0.1 s steps) until they line up.")
+                      "offset (0.1 s steps) until they line up. Keep buttons only tick boxes; nothing is deleted until "
+                      "'Move checked to Recycle Bin'.")
         note.setObjectName("note")
         root.addWidget(note)
 
@@ -120,6 +161,15 @@ class CompareWindow(QDialog):
     def _audio(self):
         self.a.engine.mpv.mute = not self.snd_l.isChecked()
         self.b.engine.mpv.mute = self.snd_l.isChecked()
+        self._set_volume(self.vol.value())
+
+    def _set_volume(self, v):
+        CompareWindow.volume = v
+        for side in (self.a, self.b):
+            try:
+                side.engine.mpv.volume = v
+            except Exception:
+                pass
 
     def _on_pos(self, pos):
         self.position = pos
