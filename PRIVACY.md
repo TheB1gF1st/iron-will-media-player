@@ -33,4 +33,4 @@ If this policy changes, the new version will be posted here with a new date.
 
 ## Contact
 
-Questions about this policy: open an issue at https://github.com/TheB1gF1st/iron-will-media-player/issues
+Questions about this policy: email info@in33dstuff.com or open an issue at https://github.com/TheB1gF1st/iron-will-media-player/issues
